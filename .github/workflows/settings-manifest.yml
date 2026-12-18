@@ -1,0 +1,51 @@
+name: Check settings manifest
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify manifest data against the checked-out commit
+        run: |
+          python3 -I -S - <<'PY'
+          import re
+          import subprocess
+
+          def require(ok, reason, line):
+              if not ok:
+                  raise SystemExit(f"REFUSE_MANIFEST_{reason} at line {line}")
+
+          tree = {}
+          raw = subprocess.check_output(["git", "ls-tree", "-r", "-t", "-z", "HEAD"])
+          for record in raw.rstrip(b"\0").split(b"\0"):
+              meta, name = record.split(b"\t", 1)
+              tree[name] = meta.split()[0]
+          regular = {b"100644", b"100755"}
+          path = "config/manifest.tsv"
+          require(tree.get(path.encode()) in regular, "FILE", 1)
+          data = subprocess.check_output(["git", "show", "HEAD:" + path]).decode("utf-8")
+          lines = data.splitlines()
+          require(len(lines) > 1 and lines[0] == "key\tpath\tstate\tpurpose", "HEADER", 1)
+          seen = set()
+          for line, text in enumerate(lines[1:], 2):
+              row = text.split("\t")
+              require(len(row) == 4 and all(x.strip() for x in row), "ROW", line)
+              key, target, state, purpose = row
+              require(re.fullmatch(r"(?:new:)?[a-z0-9-]+", key), "KEY", line)
+              name = key.removeprefix("new:")
+              require(name not in seen, "DUPLICATE", line)
+              seen.add(name)
+              clean = target.removesuffix("/")
+              require(target == target.strip() and "\\" not in target
+                      and all(part not in ("", ".", "..") for part in clean.split("/")), "PATH", line)
+              require(re.fullmatch(r"published|unavailable|held-(?:at|for):[a-z0-9.]+", state), "STATE", line)
+              if state == "published" or state.startswith("held-for:"):
+                  modes = {b"040000"} if target.endswith("/") else regular
+                  require(tree.get(clean.encode()) in modes, "TARGET", line)
+          print(f"Verified {len(seen)} manifest rows")
+          PY
