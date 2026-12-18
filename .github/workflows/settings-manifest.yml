@@ -14,11 +14,15 @@ jobs:
         run: |
           python3 -I -S - <<'PY'
           import re
+          import contextlib
+          import io
+          import sys
           import subprocess
 
           def require(ok, reason, line):
               if not ok:
-                  raise SystemExit(f"REFUSE_MANIFEST_{reason} at line {line}")
+                  print(f"REFUSE_MANIFEST_{reason} at line {line}", file=sys.stderr)
+                  raise SystemExit(1)
 
           tree = {}
           raw = subprocess.check_output(["git", "ls-tree", "-r", "-t", "-z", "HEAD"])
@@ -27,25 +31,50 @@ jobs:
               tree[name] = meta.split()[0]
           regular = {b"100644", b"100755"}
           path = "config/manifest.tsv"
-          require(tree.get(path.encode()) in regular, "FILE", 1)
-          data = subprocess.check_output(["git", "show", "HEAD:" + path]).decode("utf-8")
-          lines = data.splitlines()
-          require(len(lines) > 1 and lines[0] == "key\tpath\tstate\tpurpose", "HEADER", 1)
-          seen = set()
-          for line, text in enumerate(lines[1:], 2):
-              row = text.split("\t")
-              require(len(row) == 4 and all(x.strip() for x in row), "ROW", line)
-              key, target, state, purpose = row
-              require(re.fullmatch(r"(?:new:)?[a-z0-9-]+", key), "KEY", line)
-              name = key.removeprefix("new:")
-              require(name not in seen, "DUPLICATE", line)
-              seen.add(name)
-              clean = target.removesuffix("/")
-              require(target == target.strip() and "\\" not in target
-                      and all(part not in ("", ".", "..") for part in clean.split("/")), "PATH", line)
-              require(re.fullmatch(r"published|unavailable|held-(?:at|for):[a-z0-9.]+", state), "STATE", line)
-              if state == "published" or state.startswith("held-for:"):
-                  modes = {b"040000"} if target.endswith("/") else regular
-                  require(tree.get(clean.encode()) in modes, "TARGET", line)
-          print(f"Verified {len(seen)} manifest rows")
+          def validate(tree, read):
+              require(tree.get(path.encode()) in regular, "FILE", 1)
+              data = read()
+              lines = data.splitlines()
+              require(len(lines) > 1 and lines[0] == "key\tpath\tstate\tpurpose", "HEADER", 1)
+              seen = set()
+              for line, text in enumerate(lines[1:], 2):
+                  row = text.split("\t")
+                  require(len(row) == 4 and all(x.strip() for x in row), "ROW", line)
+                  key, target, state, purpose = row
+                  require(re.fullmatch(r"(?:new:)?[a-z0-9-]+", key), "KEY", line)
+                  name = key.removeprefix("new:")
+                  require(name not in seen, "DUPLICATE", line)
+                  seen.add(name)
+                  clean = target.removesuffix("/")
+                  require(target == target.strip() and "\\" not in target
+                          and all(part not in ("", ".", "..") for part in clean.split("/")), "PATH", line)
+                  require(re.fullmatch(r"published|unavailable|held-(?:at|for):[a-z0-9.]+", state), "STATE", line)
+                  if state == "published" or state.startswith("held-for:"):
+                      modes = {b"040000"} if target.endswith("/") else regular
+                      require(tree.get(clean.encode()) in modes, "TARGET", line)
+
+          header = "key\tpath\tstate\tpurpose\n"
+          row = "sample\tfile\tpublished\tExample\n"
+          fixture = {path.encode(): b"100644", b"file": b"100644"}
+          validate(fixture, lambda: header + row)
+          for reason, sample, objects in [
+              ("FILE", header + row, {}),
+              ("HEADER", "wrong\n" + row, fixture),
+              ("ROW", header + "bad\n", fixture),
+              ("KEY", header + row.replace("sample", "!"), fixture),
+              ("DUPLICATE", header + row + row, fixture),
+              ("PATH", header + row.replace("file", "../file"), fixture),
+              ("STATE", header + row.replace("published", "invalid"), fixture),
+              ("TARGET", header + row, {**fixture, b"file": b"120000"}),
+          ]:
+              errors = io.StringIO()
+              with contextlib.redirect_stderr(errors):
+                  try:
+                      validate(objects, lambda: sample)
+                  except SystemExit as exc:
+                      if exc.code != 1 or not errors.getvalue().startswith(f"REFUSE_MANIFEST_{reason} at line "):
+                          raise AssertionError(reason) from exc
+                  else:
+                      raise AssertionError(reason)
+          validate(tree, lambda: subprocess.check_output(["git", "show", "HEAD:" + path]).decode("utf-8"))
           PY
